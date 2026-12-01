@@ -179,6 +179,7 @@ http://127.0.0.1:8000
 ```
 
 El frontend se sirve desde la carpeta interface/frontend y el backend está en interface/backend.
+Inicia Uvicorn desde la raíz como en el ejemplo; antes del primer acceso crea el usuario administrador.
 
 ### Acceso por roles
 
@@ -191,27 +192,43 @@ python -m interface.backend.auth crear-usuario mario --rol administrador
 
 | Rol | Puede |
 |---|---|
-| `consulta` | Ver el panel de estado, el histórico y usar el asistente |
-| `dba` | Además: forzar una revisión nueva, ver el detalle técnico, subir AWR y reiniciar la conexión |
-| `administrador` | Además: gestionar usuarios desde la pestaña *Usuarios* |
+| `consulta` | Ver estado e histórico, sesiones, Queries, descargar informes y usar el asistente |
+| `dba` | Además: forzar revisiones, ver detalle técnico, consultar sesiones completas, subir AWR, analizar SQL y reiniciar la conexión |
+| `administrador` | Además: gestionar usuarios y consultar/generar/descargar informes AWR semanales |
 
 El panel de estado no usa IA (revisión determinista con caché). El asistente es un panel lateral opcional
-que solo consume LLM cuando el usuario le pregunta. Variables: `SIMBA_USERS_FILE`, `SIMBA_SESSION_HOURS`
-(8 por defecto) y `SIMBA_COOKIE_SECURE` (activar con HTTPS). Tras 5 intentos fallidos el usuario queda
-bloqueado 5 minutos.
+que solo consume LLM cuando el usuario le pregunta. Las contraseñas se almacenan con PBKDF2-SHA256; las
+sesiones de autenticación viven en memoria y caducan según `SIMBA_SESSION_HOURS` (8 por defecto).
+`SIMBA_USERS_FILE` cambia el fichero JSON de usuarios y `SIMBA_COOKIE_SECURE` activa la cookie segura
+(necesario al servir por HTTPS). Tras 5 intentos fallidos el usuario queda bloqueado 5 minutos. Las
+operaciones de escritura autenticadas requieren el token CSRF de la sesión.
 
 Si hay bloqueos, la tarjeta *Bloqueos* lista **todas** las sesiones bloqueantes raíz (instancia, SID/serial,
 usuario, máquina, programa, estado, a cuántas bloquea, objeto y SQL), y el asistente las enumera.
 
 ### Mejoras de queries (informe semanal)
 
-La pestaña *Queries* y la herramienta del asistente `get_query_improvement_recommendations` leen, solo en
-lectura, los Excel del informe semanal de SQL más costosas y la hoja *Seguimiento* del proyecto de mejoras.
+La pestaña *Queries* y la herramienta del asistente `get_query_improvement_recommendations` leen los Excel
+del informe semanal de SQL más costosas y la hoja *Seguimiento* del proyecto de mejoras.
 Sin IA, señalan: SQL nuevas en el top sin seguimiento, completadas que siguen en el top tras una semana
 completa, mejoras estancadas (4+ semanas), completadas sin medir o que empeoran, y pistas técnicas (varios
-planes, muchas lecturas por fila, exceso de ejecuciones, PL/SQL, batch pesado). Los textos están en
-`query_reports/recommendations.json` para que el DBA los revise. Variables: `SIMBA_QUERY_REPORTS_DIR`
-(carpeta con `PRAGU4E_Informe_Semana_*.xlsx`) y `SIMBA_QUERY_TRACKING_FILE` (opcional, `PRAGU4E_Seguimiento.xlsx`).
+planes, muchas lecturas por fila, exceso de ejecuciones, PL/SQL, batch pesado). La vista Tablero permite a
+DBA editar estado, prioridad, responsable y nota en una capa JSON local, separada de los Excel; cualquier
+usuario puede asignarse una SQL disponible. Los comentarios del hilo requieren rol DBA y las notificaciones
+se envían a las personas implicadas o mencionadas. El análisis técnico de una SQL está disponible para DBA,
+es determinista y de solo lectura. Los textos de recomendaciones están en `query_reports/recommendations.json`.
+Variables: `SIMBA_QUERY_REPORTS_DIR` (carpeta con `PRAGU4E_Informe_Semana_*.xlsx`),
+`SIMBA_QUERY_TRACKING_FILE` (opcional, `PRAGU4E_Seguimiento.xlsx`), `SIMBA_QUERY_BOARD_FILE` y
+`SIMBA_QUERY_NOTIF_FILE` (almacenamiento local del tablero y notificaciones).
+
+### AWR y generación semanal
+
+La sección *AWR*, visible solo para administradores, muestra la disponibilidad de snapshots por instancia
+en horario laboral (caché de 60 s) y el estado del informe semanal. El backend puede generar ese Excel
+automáticamente según `SIMBA_WEEKLY_ENABLED`, `SIMBA_WEEKLY_DAY` y `SIMBA_WEEKLY_HOUR`; también se puede
+generar manualmente desde la interfaz. El destino se elige con `SIMBA_WEEKLY_OUTPUT_DIR`, luego
+`SIMBA_QUERY_REPORTS_DIR` y, si no se configuran, `data/informes_semanales/`. La configuración de horario
+laboral se define con `SIMBA_AWR_WORK_START` y `SIMBA_AWR_WORK_END`.
 
 ### Modo presentación
 
@@ -246,6 +263,15 @@ dbAgent/
 │   ├── __init__.py
 │   ├── connection.py
 │   └── queries.py
+├── health/
+│   ├── checker.py
+│   ├── store.py
+│   └── recommendations.json
+├── query_reports/
+│   ├── advisor.py
+│   ├── awr_weekly.py
+│   ├── board_store.py
+│   └── sql_analysis.py
 ├── docs/
 │   ├── awr_example.html
 │   ├── example.html
@@ -258,10 +284,12 @@ dbAgent/
 │   ├── backend/
 │   │   ├── __init__.py
 │   │   ├── api_handlers.py
+│   │   ├── auth.py
 │   │   └── main.py
 │   └── frontend/
 │       ├── js/
 │       ├── index.html
+│       ├── inactivas.html
 │       └── styles.css
 ├── report/
 │   ├── __init__.py
@@ -271,6 +299,8 @@ dbAgent/
 │   └── template.html
 ├── reports/
 │   └── (informes HTML generados)
+├── data/
+│   └── (usuarios y datos locales JSON/JSONL; no versionados)
 ├── tests/
 │   ├── conftest.py
 │   ├── api/
@@ -324,8 +354,19 @@ El backend FastAPI expone endpoints como:
 - POST /api/auth/login, POST /api/auth/logout, GET /api/auth/me
 - POST /api/health-check, GET /api/health-history, GET /api/health-check/{id}/detail (dba)
 - GET/POST /api/users, PATCH/DELETE /api/users/{username} (administrador)
+- GET /api/inactive-sessions, GET /api/blocking-sessions (dba)
+- GET /api/query-improvements, GET /api/query-board, PUT /api/query-board/{sql_id} (dba),
+  POST /api/query-board/{sql_id}/assign-me, operaciones de comentarios y notificaciones
+- GET /api/sql-analysis/{sql_id} (dba)
+- GET /api/awr/snapshots, GET /api/awr/weekly, POST /api/awr/weekly/generate y
+  GET /api/awr/weekly/download (administrador)
+- GET /api/events (flujo SSE autenticado; no aparece en OpenAPI)
 
-Todos los endpoints salvo el login requieren sesión (cookie `simba_session`).
+Los endpoints funcionales requieren sesión autenticada mediante cookie `simba_session`; las excepciones
+son `POST /api/auth/login` y `POST /api/auth/logout`.
+Las operaciones de escritura con una sesión válida requieren además el token CSRF de sesión. Los
+historiales del chat viven en memoria, se aíslan por `X-Session-Id`, caducan tras 30 minutos de inactividad y se limitan a 200 mensajes;
+el navegador conserva el identificador en `sessionStorage`.
 
 Más detalles en interface/backend/main.py y interface/backend/api_handlers.py.
 
@@ -338,13 +379,14 @@ Notas importantes:
 
 ## 9. Revisión de estado (RF022)
 
-`health/checker.py` ejecuta una revisión única sin LLM (CPU, bloqueos con causa probable, límites de
-conexiones, tablespaces/TEMP/UNDO, sesiones inactivas, problemas de Oracle registrados en el ADR, esperas y operaciones
-largas), aplica reglas de DBA y guarda el resultado en ficheros JSON Lines (`data/health/checks.jsonl` y
-`data/health/requests.jsonl`, ignorados por git; no se usa ninguna base de datos).
+`health/checker.py` ejecuta una revisión única sin LLM (CPU, bloqueos, límites de conexiones,
+tablespaces/TEMP/UNDO, sesiones inactivas, problemas de Oracle del ADR, esperas y operaciones largas),
+aplica reglas y guarda el resultado en ficheros JSON Lines (por defecto
+`data/health/checks.jsonl` y `data/health/requests.jsonl`; no se usa una base de datos).
 
 - Caché: se reutiliza la última revisión durante `SIMBA_HEALTH_CACHE_MINUTES` (10 por defecto).
 - Histórico: cada pregunta queda registrada con su fecha, quién preguntó y la revisión devuelta.
+- `SIMBA_HEALTH_DIR` permite cambiar el directorio de estos ficheros.
 - API: `POST /api/health-check?force=true|false` y `GET /api/health-history?limit=20`.
 - Algunas comprobaciones requieren permisos (`DBA_TABLESPACE_USAGE_METRICS`, `V$DIAG_PROBLEM`); si
   faltan, se marcan como "No disponible" sin abortar la revisión.
@@ -384,7 +426,7 @@ El análisis está en report/awr_analyzer.py y el seguimiento en vivo en report/
 - Desde la web: arrastra el .html sobre el chat o usa el botón "Cargar informe AWR". El resumen no requiere BD ni LLM; el seguimiento en vivo requiere BD conectada.
 - **Seguimiento tras el análisis**: al resumir el AWR se ejecutan automáticamente consultas de solo lectura asociadas a los hallazgos (SQL → RF002/RF010, CPU → RF001/RF003, bloqueos → RF005/RF017, esperas → RF015, sesiones → RF014/RF020, memoria → RF008/RF008.1; sin hallazgos → RF007/RF008/RF015) y se comparan los SQL IDs del AWR con el estado actual. El resultado se añade al resumen.
 - Seguridad: el contenido del AWR solo selecciona áreas; las acciones salen de una lista blanca fija y los SQL IDs deben tener formato Oracle (13 caracteres alfanuméricos). Hay límite de 12 consultas y presupuesto de tiempo `SIMBA_AWR_FOLLOWUP_BUDGET_S` (30 s). Si no hay BD, se devuelve solo el resumen.
-- `SIMBA_AWR_FOLLOWUP=false` desactiva el seguimiento en la subida web (útil si la API se expone sin autenticación).
+- La subida web requiere rol `dba`. `SIMBA_AWR_FOLLOWUP=false` desactiva el seguimiento en vivo asociado a esa subida.
 - Los ficheros se guardan en `awr/` con nombre generado por el servidor (`awr_<dd-mm-YYYY_HH-MM-SS>_<token>.html`) y nunca se sirven de vuelta al navegador.
 - Validaciones: extensión .html/.htm, fichero no vacío, cabecera `WORKLOAD REPOSITORY` y tamaño máximo `SIMBA_AWR_MAX_MB` (20 MB por defecto).
 - Se conservan como máximo `SIMBA_AWR_MAX_FILES` informes (50 por defecto); se eliminan los más antiguos.
@@ -464,13 +506,13 @@ No hace falta Oracle real ni un LLM real para ejecutar la suite principal.
 
 Este proyecto no pretende ser una capa de seguridad de producción por defecto. El enfoque actual es operativo y local.
 
-Riesgos actuales documentados en código:
-- CORS abierto por defecto (mitigado por la cookie de sesión SameSite=strict)
-- autenticación local básica: usuarios en fichero JSON y sesiones en memoria (se pierden al reiniciar)
-- uso local del backend y del frontend
-- exposición de errores internos en endpoints de estado
-- conexión Oracle y agente LLM con reintentos independientes
-- subida de informes AWR sin autenticación (mitigada con límite de tamaño, validación de contenido, nombre generado en servidor y rotación de ficheros)
+Riesgos y límites actuales:
+- CORS permite `*` por defecto para uso local; en ese modo no se habilitan credenciales CORS. Para otros despliegues, configura orígenes concretos.
+- autenticación local: usuarios en fichero JSON y sesiones en memoria (se pierden al reiniciar); no hay integración LDAP/SSO.
+- exposición de mensajes de error internos en algunos endpoints.
+- conexión Oracle y agente LLM con reintentos independientes.
+- la subida AWR está restringida al rol `dba` y cuenta con límites de tamaño, validación de contenido, nombre generado en servidor y rotación; el seguimiento en vivo puede desactivarse con `SIMBA_AWR_FOLLOWUP=false`.
+- las operaciones HTTP de escritura requieren el token CSRF de sesión; la cookie usa `SameSite=strict` y `SIMBA_COOKIE_SECURE` permite marcarla como `Secure` al servir por HTTPS.
 
 Antes de cualquier despliegue real, sería necesario:
 - restringir CORS a orígenes concretos
@@ -503,5 +545,5 @@ La parte más relevante del sistema está en:
 
 ### Seguimiento de queries: tablero, lista y análisis DBA
 
-- La pestaña **Queries** ofrece tres vistas del seguimiento semanal: **Tablero** (columnas por estado, estilo Jira), **Lista** (tabla ordenable) y **Recomendaciones**. El tablero es de solo lectura: el Excel de seguimiento sigue siendo la fuente.
+- La pestaña **Queries** ofrece tres vistas del seguimiento semanal: **Tablero** (columnas por estado, estilo Jira), **Lista** (tabla ordenable) y **Recomendaciones**. Los Excel siguen siendo la fuente de las métricas y el seguimiento importado; los cambios hechos desde el tablero se guardan aparte en JSON y no alteran esos Excel.
 - Rol **dba** o superior: `GET /api/sql-analysis/{sql_id}` y la herramienta del agente `analyze_sql_performance` analizan una SQL en la BD (solo SELECT). Revisan los cursores, los planes AWR de 30 días, la tendencia de 14 días, las estadísticas, los índices, los baselines y las SQL hijas de PL/SQL. Con esos datos generan recomendaciones que el equipo funcional debe verificar.

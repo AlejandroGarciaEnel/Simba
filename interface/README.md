@@ -1,292 +1,135 @@
-# SIMBA - Interfaz Web
+# SIMBA · Interfaz web
 
-Interfaz conversacional web estilo Gemini para el monitor de base de datos Oracle.
+Interfaz web ligera (HTML, CSS y JavaScript sin framework) y API REST FastAPI para el monitor Oracle.
+La aplicación se sirve desde `interface/frontend`; el backend y sus integraciones están en
+`interface/backend`. La configuración general, instalación y proveedores LLM se describen en el
+[README principal](../README.md); la guía corporativa independiente de GenAI Hub está en
+[`docs/GenAIHub.md`](../docs/GenAIHub.md).
 
-## 🚀 Inicio Rápido
+## Inicio
 
-### 1. Instalar dependencias
+Desde la raíz del repositorio, instala las dependencias Python y configura `.env` siguiendo
+`.env.example`. Crea el primer administrador (la contraseña se solicita de forma interactiva):
 
-```bash
-pip install -r ../requirements.txt
+```powershell
+python -m interface.backend.auth crear-usuario admin --rol administrador
 ```
 
-Dependencias del backend:
-- `fastapi>=0.100.0`
-- `uvicorn[standard]>=0.23.0`
-- `python-multipart>=0.0.9` (subida de informes AWR)
+Inicia el servidor desde la raíz:
 
-### 2. Iniciar el servidor backend
-
-```bash
-cd backend
-python main.py
+```powershell
+python -m uvicorn interface.backend.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-O con uvicorn:
+Abre <http://127.0.0.1:8000> e inicia sesión. El servidor intenta inicializar Oracle y el LLM por
+separado; un fallo en cualquiera de ellos se muestra en el estado del sistema. Algunas vistas de
+diagnóstico determinista pueden funcionar sin el LLM. No se recomienda exponer el servidor a una red
+compartida sin una revisión de seguridad.
 
-```bash
-uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
+## Funcionalidad y permisos
+
+Los roles son acumulativos:
+
+| Rol | Acceso |
+|---|---|
+| `consulta` | Estado e histórico, sesiones, consultas/recomendaciones, asignarse una SQL, ver comentarios, descargar informes y usar el asistente |
+| `dba` | Además: forzar revisión, detalle técnico, listado de sesiones inactivas y bloqueantes, reiniciar componentes, cargar AWR, analizar SQL y editar el tablero |
+| `administrador` | Además: gestionar usuarios y consultar snapshots/generar/descargar informes semanales AWR |
+
+La pestaña **Estado** presenta una revisión determinista sin LLM: CPU, bloqueos, límites, espacio,
+sesiones inactivas, problemas Oracle, esperas y operaciones largas. Reutiliza una caché configurable
+(`SIMBA_HEALTH_CACHE_MINUTES`; por defecto 10 minutos), registra las revisiones y las solicitudes en
+JSON Lines (por defecto `data/health/`, configurable con `SIMBA_HEALTH_DIR`). Los datos técnicos están
+restringidos a DBA.
+
+**Sesiones** muestra tendencias y bloqueos; el listado completo y exportable de sesiones inactivas
+está en `/inactivas` y requiere DBA. La API aplica una caché de 60 segundos al listado inactivo y de
+15 segundos a los bloqueos.
+
+**Queries** combina recomendaciones deterministas a partir de los Excel semanales y del fichero de
+seguimiento configurados en `SIMBA_QUERY_REPORTS_DIR` y `SIMBA_QUERY_TRACKING_FILE`. Incluye vistas
+Tablero, Lista y Recomendaciones. Los cambios del tablero (estado, prioridad, persona y nota), hilos de
+comentarios y notificaciones se guardan en JSON local aparte de los Excel
+(`SIMBA_QUERY_BOARD_FILE`, `SIMBA_QUERY_NOTIF_FILE`). DBA puede editar y comentar; cualquier usuario
+puede asignarse una SQL que no esté asignada a otra persona. El análisis técnico de SQL para DBA es
+determinista, de solo lectura y puede consultar cursores, planes AWR (30 días), tendencia (14 días),
+estadísticas, índices y SQL hijas de PL/SQL.
+
+La pestaña **AWR**, solo para administrador, presenta el estado de snapshots AWR y los informes
+semanales. El informe semanal se genera automáticamente según `SIMBA_WEEKLY_ENABLED`,
+`SIMBA_WEEKLY_DAY` y `SIMBA_WEEKLY_HOUR`, o se puede solicitar manualmente. El horario de snapshots
+se configura con `SIMBA_AWR_WORK_START` y `SIMBA_AWR_WORK_END`; salida con `SIMBA_WEEKLY_OUTPUT_DIR`
+o `SIMBA_QUERY_REPORTS_DIR` (por defecto `data/informes_semanales/`).
+
+El asistente LLM es opcional desde el panel lateral y también está disponible como chat. Para cargar
+informes AWR, el rol DBA puede arrastrar un `.html`/`.htm` al chat o usar el selector. Se valida la
+extensión, la firma AWR y el tamaño (`SIMBA_AWR_MAX_MB`, 20 MB por defecto); se renombran en el
+servidor y se rotan hasta `SIMBA_AWR_MAX_FILES` (50 por defecto). El resumen no requiere LLM; el
+contraste en vivo requiere BD y puede desactivarse para las subidas web con
+`SIMBA_AWR_FOLLOWUP=false`.
+
+El **modo presentación** transforma nombres y valores sensibles en el navegador para mostrar o
+capturar las vistas. Es una ayuda visual, no un mecanismo de anonimización del tráfico o de
+almacenamiento.
+
+## API
+
+Las rutas funcionales requieren la cookie `simba_session`; `POST /api/auth/login` y
+`POST /api/auth/logout` son las excepciones. Las operaciones de escritura con una sesión válida
+requieren el token CSRF de sesión (`X-CSRF-Token`). El historial de chat
+se mantiene en memoria del servidor, aislado por `X-Session-Id`, caduca tras 30 minutos de inactividad
+y conserva hasta 200 mensajes por sesión.
+
+El flujo SSE de `GET /api/events` publica estado y notificaciones cada 15 segundos y se cierra a los
+300 segundos para que el navegador se reconecte; ambos valores se pueden ajustar con
+`SIMBA_SSE_INTERVAL` y `SIMBA_SSE_MAX_SECONDS`.
+
+Rutas principales (los permisos se aplican además de la sesión):
+
+| Rutas | Uso / rol mínimo |
+|---|---|
+| `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` | Autenticación |
+| `GET /api/health`, `GET /api/events` | Estado y eventos SSE / consulta |
+| `POST /api/health-check`, `GET /api/health-history` | Revisión e histórico / consulta; solo DBA puede forzar |
+| `GET /api/health-check/{id}/detail` | Datos sin procesar / DBA |
+| `POST /api/chat`, `GET /api/chat-history`, `POST /api/clear-history` | Chat / consulta |
+| `POST /api/reset-connection`, `POST /api/awr/upload` | Reinicio y subida AWR / DBA |
+| `GET /api/inactive-sessions`, `GET /api/blocking-sessions` | Detalles de sesiones / DBA |
+| `GET /api/query-improvements`, `GET /api/query-board`, `POST /api/query-board/{sql_id}/assign-me` | Queries / consulta |
+| `PUT /api/query-board/{sql_id}`, rutas `.../comments` | Editar y comentar / DBA (un autor o admin puede borrar su comentario) |
+| `GET /api/notifications`, `POST /api/notifications/read` | Notificaciones / consulta |
+| `GET /api/sql-analysis/{sql_id}` | Análisis de SQL / DBA |
+| `GET /api/awr/snapshots`, `GET /api/awr/weekly`, `POST /api/awr/weekly/generate`, `GET /api/awr/weekly/download` | Administración AWR / administrador |
+| `GET /api/download-report/{filename}` | Descargar informe HTML / consulta |
+| `GET/POST /api/users`, `PATCH/DELETE /api/users/{username}` | Gestión de usuarios / administrador |
+
+`GET /api/events` usa Server-Sent Events y no se incluye en el esquema OpenAPI. La documentación de
+cada respuesta y los modelos se mantienen en `interface/backend/main.py`.
+
+## Usuarios y configuración web
+
+Los usuarios se guardan por defecto en `data/users.json`; las contraseñas usan PBKDF2-SHA256. La
+política exige al menos 10 caracteres y, para contraseñas menores de 16, combinación de tres tipos de
+carácter; también rechaza contraseñas comunes y el nombre de usuario. Cinco intentos erróneos bloquean
+el usuario durante cinco minutos. Las sesiones de autenticación son en memoria y se pierden al
+reiniciar el servidor.
+
+Variables específicas: `SIMBA_USERS_FILE`, `SIMBA_SESSION_HOURS` (8), `SIMBA_COOKIE_SECURE` (activar
+con HTTPS), `SIMBA_CORS_ALLOWED_ORIGINS` (por defecto `*` para uso local), `SIMBA_HOST` (127.0.0.1),
+`SIMBA_PORT` (8000), `SIMBA_DB_QUERY_TIMEOUT_MS` (5000 ms), `SIMBA_HEALTH_CACHE_MINUTES`, variables
+de `SIMBA_AWR_*` y `SIMBA_WEEKLY_*`. La lista completa y los valores de proveedores LLM están en
+`.env.example` y en el README principal.
+
+## Desarrollo y validación
+
+Los scripts del frontend son JavaScript clásico; su orden de carga en las páginas forma parte de la
+integración. Al añadir clases Tailwind, regenera los CSS versionados desde la raíz con
+`npm run build:css`. Los tests de helpers del frontend se ejecutan con Node 20 o superior:
+
+```powershell
+npm install
+npm test
 ```
 
-### 3. Acceder a la interfaz
-
-Abre tu navegador en: **http://localhost:8000** e inicia sesión. El primer administrador se crea con
-`python -m interface.backend.auth crear-usuario <usuario> --rol administrador` (desde la raíz del proyecto).
-
----
-
-## 📋 Características
-
-✅ **Login y roles** — Consulta, DBA y Administrador (ver README principal)  
-✅ **Panel de estado** — Revisión sin IA, agrupada por área, con sugerencias y responsable  
-✅ **Queries** — Recomendaciones sobre el informe semanal de SQL costosas y su seguimiento (`GET /api/query-improvements`)  
-✅ **Histórico** — Quién consultó, cuándo y qué estado se devolvió  
-✅ **Detalle técnico** — Datos en bruto de cada comprobación (DBA)  
-✅ **Gestión de usuarios** — Alta, rol, activación y contraseña (Administrador)  
-✅ **Asistente opcional** — Panel lateral con el agente; solo se usa cuando se necesita  
-✅ **Chat conversacional** — Interfaz estilo Gemini con historial  
-✅ **Dark mode** — Tema oscuro/claro persistente en navegador  
-✅ **Markdown rendering** — Soporte para formato de texto enriquecido  
-✅ **Tablas interactivas** — Renderización de datos tabulares  
-✅ **Acciones rápidas** — Botones de atajos para queries comunes  
-✅ **Descarga automática de informes** — Genera HTML al solicitarlo  
-✅ **3 reintentos de conexión** — Manejo automático de fallos BD  
-✅ **Botón de reintento manual** — Intenta reconectar cuando falla  
-✅ **Historial por sesión** — aislado en el servidor por `X-Session-Id`; el frontend lo guarda en sessionStorage (se pierde al cerrar la pestaña)  
-✅ **Análisis de informes AWR** — arrastra un `.html` sobre el chat o usa el botón "Cargar informe AWR"  
-✅ **Responsive** — Funciona en móvil, tablet y desktop  
-
----
-
-## 🏗️ Arquitectura
-
-```
-┌─────────────────────────────────────┐
-│  Frontend (HTML + CSS + Vanilla JS)  │
-│  - index.html → estructura           │
-│  - styles.css → estilos              │
-│  - js/*.js → lógica interactiva      │
-└────────────┬────────────────────────┘
-             │ HTTP (fetch)
-             ▼
-┌─────────────────────────────────────┐
-│  Backend (FastAPI)                   │
-│  - main.py → servidor REST           │
-│  - api_handlers.py → adaptador       │
-└────────────┬────────────────────────┘
-             │ importa
-             ▼
-┌─────────────────────────────────────┐
-│  Agente Existente                    │
-│  - agent/agent.py (LangChain)        │
-│  - db/connection.py (Oracle)         │
-│  - db/queries.py (SQL)               │
-│  - report/generator.py (HTML)        │
-└─────────────────────────────────────┘
-```
-
----
-
-## 📡 API Endpoints
-
-### `GET /api/health`
-Verifica el estado del servidor y conexión BD.
-
-**Response:**
-```json
-{
-    "status": "ok",
-    "db_connected": true,
-    "llm_ready": true,
-    "db_error": null,
-    "llm_error": null,
-    "message": "Servidor activo"
-}
-```
-
-### `POST /api/chat`
-Envía un mensaje y recibe respuesta del agente. El historial se aísla por sesión con la cabecera `X-Session-Id` (el servidor devuelve el id en la respuesta). Devuelve `503` si la BD o el agente LLM no están disponibles y `400` si el mensaje está vacío.
-
-**Request:**
-```json
-{
-    "message": "¿Cuánta CPU está usando la base de datos?",
-    "history": [...]
-}
-```
-
-**Response:**
-```json
-{
-    "success": true,
-    "message": "El uso actual de CPU es del 45.23%",
-    "error": false,
-    "is_report": false,
-    "can_retry": false,
-    "report": null
-}
-```
-
-### `POST /api/reset-connection`
-Intenta resetear solo el componente que falle (BD y/o LLM) con 3 reintentos automáticos.
-
-**Response:**
-```json
-{
-    "success": true,
-    "message": "Conexión establecida correctamente",
-    "db_connected": true,
-    "llm_ready": true
-}
-```
-
-### `GET /api/download-report/{filename}`
-Descarga un informe HTML generado.
-
-### `POST /api/awr/upload`
-Sube un informe AWR (RF021) como `multipart/form-data` en el campo `file`. Se usa al arrastrar el `.html` sobre el chat o con el botón "Cargar informe AWR". El fichero se guarda en `./awr` con un nombre generado por el servidor y se devuelve el resumen. El resumen no requiere BD ni LLM; si la BD está conectada y `SIMBA_AWR_FOLLOWUP` no es `false`, se ejecuta además el seguimiento en vivo y se añade al resumen.
-
-**Response 200:**
-```json
-{
-  "success": true,
-  "filename": "awr_30-09-2026_10-15-02_ab12cd34.html",
-  "message": "Resumen AWR para ...\n\n=== Contraste en vivo ...",
-  "summary": "Resumen AWR para ...",
-  "followup": "=== Contraste en vivo ... (vacío si no hay BD)"
-}
-```
-
-**Errores:** `400` extensión no válida, fichero vacío o no es un AWR; `413` supera `SIMBA_AWR_MAX_MB`.
-
-### `GET /api/chat-history`
-Retorna el historial de chat de la sesión (`X-Session-Id`).
-
-### `POST /api/clear-history`
-Limpia el historial de la sesión (`X-Session-Id`).
-
----
-
-## ⚙️ Configuración
-
-El backend hereda todas las variables de entorno del `.env` en la raíz del proyecto:
-
-```env
-# Oracle Database
-DB_HOST=localhost
-DB_PORT=1521
-DB_USER=mon_user
-DB_PASSWORD=password
-DB_SERVICE=ORCLPDB1
-# Opcional: activa modo Thick de python-oracledb (por defecto, modo Thin)
-# ORACLE_CLIENT_DIR=C:\oracle\instantclient_23_0
-
-# LLM (openai o genaihub)
-LLM_PROVIDER=openai
-OPENAI_API_KEY=sk-...
-OPENAI_MODEL=gpt-4o
-# Para GenAI Hub: ver GENAIHUB_* en .env.example
-
-# Servidor
-SIMBA_HOST=127.0.0.1
-SIMBA_PORT=8000
-SIMBA_CORS_ALLOWED_ORIGINS=*
-SIMBA_DB_QUERY_TIMEOUT_MS=5000
-
-# Informes AWR subidos (RF021)
-SIMBA_AWR_MAX_MB=20
-SIMBA_AWR_MAX_FILES=50
-SIMBA_AWR_FOLLOWUP=true
-SIMBA_AWR_FOLLOWUP_BUDGET_S=30
-```
-
----
-
-## 🔄 Flujo de Descarga de Informe
-
-1. Usuario pregunta: *"Genera un informe"*
-2. Frontend envía mensaje a `/api/chat`
-3. Backend detecta solicitud RF006 y genera HTML
-4. Respuesta incluye `is_report: true` y datos del archivo
-5. JavaScript descarga automáticamente el `.html`
-6. Se muestra notificación de éxito
-
----
-
-## 🛠️ Desarrollo
-
-### Estructura de directorios
-
-```
-interface/
-├── __init__.py
-├── README.md (este archivo)
-├── backend/
-│   ├── __init__.py
-│   ├── main.py (servidor FastAPI)
-│   └── api_handlers.py (adaptador agente)
-└── frontend/
-    ├── index.html
-    ├── styles.css
-    ├── js/            (core, live, estado, queries, history-users, assistant, main)
-    └── tailwind/      (fuentes de vendor/tailwind-*.css → `npm run build:css`)
-```
-
-### Modificar estilos
-
-- **Colores**: Editar variables CSS en `styles.css` (`:root`)
-- **Layout**: Modificar flexbox/grid en `styles.css`
-- **Tema**: Agregar nuevas clases en `body.dark-theme`
-
-### Agregar features
-
-- **Nuevos endpoints**: Editar `backend/main.py`
-- **Lógica de chat**: Modificar `api_handlers.py` (ChatHandler)
-- **UI**: Actualizar `index.html` y el módulo correspondiente de `js/` (scripts clásicos; respetar el orden de carga). Si se usan clases nuevas de Tailwind, ejecutar `npm run build:css`
-
----
-
-## 🐛 Troubleshooting
-
-### "Error de conexión con la BD"
-
-1. Verifica variables de entorno en `.env`
-2. Comprueba que Oracle está accesible
-3. Intenta con el botón "Reintentar"
-4. Revisa logs del servidor
-
-### "El agente no responde"
-
-- Verifica OPENAI_API_KEY (o la configuración GENAIHUB_* según LLM_PROVIDER)
-- Comprueba conexión a Internet
-- Revisa la consola del navegador (F12)
-
-### "El informe no descarga"
-
-- Asegúrate de que la BD responde
-- Comprueba permisos de lectura
-- Revisa que `report/generator.py` existe
-
----
-
-## 📝 Notas
-
-- **Historial**: Se guarda en `sessionStorage` (solo la pestaña actual); el tema oscuro/claro usa `localStorage`
-- **Persistencia**: Para guardar entre sesiones, descarga regularmente tus informes
-- **Seguridad**: La API valida nombres de archivo antes de descargar
-- **Performance**: El frontend es ultraligero (sin frameworks)
-
----
-
-## 🚀 Próximas mejoras
-
-- [ ] Historial persistente en backend (JSON/SQLite)
-- [ ] Tabla de resultados con ordenamiento interactivo
-- [ ] Exportar chat a PDF/TXT
-- [ ] Autenticación de usuario
-- [ ] Tema personalizado (colores custom)
-- [ ] Soporte multiidioma
-
----
-
-**¿Problemas?** Revisa los logs del servidor: `VSCODE_TARGET_SESSION_LOG`
+Para validar backend y frontend, consulta las instrucciones de pruebas del README principal. Los
+tests usan dobles/mocks; no requieren una base Oracle real ni un proveedor LLM real.

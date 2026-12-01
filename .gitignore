@@ -26,7 +26,7 @@ env/
 .idea/
 
 # Copilot Starter Kit
-.github/node_modules/
+.github/
 
 # Dependencias de Node (npm run build:css / npm test)
 node_modules/
