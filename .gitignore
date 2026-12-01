@@ -9,6 +9,13 @@ __pycache__/
 # Informes generados
 reports/dbCheck_*.html
 
+# Informes AWR subidos desde la web
+awr/*.html
+awr/*.htm
+
+# Histórico local de revisiones de estado
+data/
+
 # Entornos virtuales
 .venv/
 venv/
@@ -20,3 +27,6 @@ env/
 
 # Copilot Starter Kit
 .github/
+
+# Dependencias de Node (npm run build:css / npm test)
+node_modules/
